@@ -150,8 +150,27 @@ constexpr uint64_t DS_PRIME_MASK64 = 0x28208A20A08A28ACULL;
 //    identical candidate counts: 2188.06 -> 2235.09 with DS_BASE32_SWAR and
 //    DS_BASE32_BEFORE_BASE8 both on, +2.15%. The same pair of builds measured
 //    2069.62 -> 2119.47 / 2108.75 with a 3D game sharing the GPU, so the gain
-//    held in a noisy session too. NOT YET MEASURED: the two toggles separately,
-//    DS_BASE8_SWAR, a fresh unroll sweep, and anything on sm_120.
+//    held in a noisy session too.
+//
+//    Split: DS_BASE32_BEFORE_BASE8 0 vs 1 (both with DS_BASE32_SWAR 1) measured
+//    2232.98 vs 2237.94 -- 0.22%, inside the 0.27% variance floor. So the whole
+//    gain is the POPC removal and THE REORDER IS NEUTRAL, where the cost model
+//    below predicted it would be the larger half. Left at 1 because it is
+//    nominally ahead and costs nothing; do not read the table as evidence for it.
+//
+//    DEAD END -- DS_BASE8_SWAR. Measured 2120.97 (with DS_BASE32_BEFORE_BASE8 0,
+//    i.e. base 8 back at warp-reach 0.30) against 2232.16 for the default build
+//    re-run immediately afterwards in the same clean session: -5.0%. The model
+//    predicted a small gain. Removing POPC is NOT a win in itself: base 32 traded
+//    4 POPC + 3 IMAD for 9 instructions, base 8 trades only 2 POPC + 1 IMAD for
+//    11, and the popcount form also reuses pc_lo, which is already computed for
+//    base 2. Keep at 0.
+//
+//    Unroll re-swept with the POPC-free base 32 in place (sm_89, same session):
+//        unroll 2  2210.72    unroll 3  2239    unroll 4  2196
+//    Still a peak at 3, with 2 and 4 now 1.3% and 1.9% below it. The optimum did
+//    not move, so the `#pragma unroll 3` guard further down stands as written.
+//    NOT YET MEASURED: anything in this note on sm_120.
 //
 //    The weighted-popcount base 32 costs 4 LOP3 + 4 POPC + 3 IMAD + adds. POPC
 //    issues at quarter rate on sm_89 (16 results/clk/SM against 64), so that one
@@ -191,6 +210,43 @@ constexpr uint64_t DS_PRIME_MASK64 = 0x28208A20A08A28ACULL;
 #define DS_BASE32_SWAR 1
 #define DS_BASE32_BEFORE_BASE8 1
 #define DS_BASE8_SWAR 0
+
+// 9. DEAD END -- FRONT BATCH. Code removed; this note is the record.
+//
+//    Idea: run the base 2/4 front over a batch of N candidates per thread with no
+//    branch on the result, shifting each pass/fail bit into a register bitmask
+//    (fmask = fmask + fmask + pass), then loop over the set bits and run the rest
+//    of the cascade only on those candidates. It removes the per-iteration
+//    BSSY/BSYNC pair and front branch, and because lanes line their survivors up
+//    against each other the later stages are entered far less often: simulated
+//    stage entries per iteration 0.605 unbatched, 0.263 at N=16, 0.226 at N=30.
+//    A plain instruction-count model put N=30 about 6% ahead.
+//
+//    Measured on sm_89 (CUDA 13.4.1), same session, identical candidate counts:
+//        unbatched 2226.01    N=16 541.49    N=30 376.87
+//    Four to six times SLOWER, and worse as the batch grows.
+//
+//    Cause, from an Nsight source-view export of the N=16 build: THE WARP
+//    FRAGMENTS. Average active threads per executed instruction:
+//        front loop body / candidate +=     31.3 unbatched     6.0 batched
+//        hoisted DS32_HI (once per window)  32   unbatched     2.0 batched
+//    82% of all executed instructions were the front loop running with 6 of 32
+//    lanes, so each warp ran the front about five times over, once per group of
+//    lanes. The groups form in the survivor loop, where lanes run different
+//    numbers of passes, and never merge again.
+//
+//    It was NOT spilling (31 registers of 40, zero spills) and NOT misplaced
+//    reconvergence: the SASS nested its BSSY/BSYNC regions correctly and the
+//    kernel was only 848 instructions. Why the barriers failed to re-merge the
+//    lanes at run time was never established; ptxas's single YIELD had moved
+//    inside the survivor loop, where only some lanes execute it, which is a
+//    suspect and no more. A __syncwarp() after the survivor loop would force the
+//    merge, but lanes of one warp can leave a 2^32 window a batch apart and a
+//    lane waiting for one that has already left would hang the kernel.
+//
+//    LESSON: any restructure in which lanes of a warp loop a different number of
+//    times risks the same fragmentation. Check "Avg. Predicated-On Threads" on
+//    the hot loop before believing an instruction-count model of such a design.
 
 // 5. DEAD END -- 32-BIT TRIP COUNT for the inner loop, replacing
 //    `while (candidate < hi_limit)`. Removes ~3 instructions per iteration at the
