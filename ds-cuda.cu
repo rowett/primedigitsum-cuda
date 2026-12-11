@@ -92,6 +92,106 @@
 //    is identical in behaviour because every break above already skips it.
 //    Measured 1947 against 1732: +12.4%, the largest single win in the kernel.
 //
+// 6. SM_120 SCALAR PINNING (DS_PIN_SCALARS_SM120, below) -- UNMEASURED, OFF.
+//    Comparing sm_89 and sm_120 SASS built from identical source at the same
+//    unroll factor, the candidate loop differs in SHAPE rather than size:
+//
+//      metric (candidate loop)      sm_89    sm_120
+//      instructions                   630       594
+//      inline c[0x0] operands         111         2
+//      IADD3 / IADD               119 /  0   32 / 45
+//      MOV                              4        45
+//
+//    Ada folds kernel parameters and table bases directly into instructions as
+//    constant-bank operands and fuses three-input adds. Blackwell materialises
+//    them into registers instead, hence 45 MOVs against 4.
+//
+//    CAVEAT ON THE EVIDENCE: there are only 2 LDC inside that loop, so the
+//    constants are NOT being reloaded each iteration -- they are already in
+//    registers and the MOVs are register-to-register shuffling, which source
+//    level pinning may well not touch. This is a hypothesis, not a fix. It is
+//    two lines, guarded to sm_120, and costs nothing to try. Leave it OFF until
+//    somebody measures it on a 5070 Ti over the pinned benchmark range.
+#define DS_PIN_SCALARS_SM120 0
+
+// 7. DEAD END -- BASE 2 FROM A REGISTER BITMASK instead of a shared load.
+//    MEASURED WORSE than the 2179.81 baseline. Kept at 0; the code remains only
+//    so the result stays reproducible.
+//
+//    This is the SECOND independent rejection of the register-bitmask idea. The
+//    first replaced `local_sp` wholesale; this was the narrow version -- base 2
+//    only, one uint64 mask, still fused with base 4 into a single branch, so it
+//    swapped one shared load for a shift and a mask without adding a branch.
+//
+//    It was retried because the pipe balance had inverted. When the bitmask was
+//    first rejected the profile read ALU 66.1% against mem pipes 58.2%; by the
+//    time it was retried it read ALU 62.6% against MEM PIPES 67.68%, since direct
+//    emit and the DS*_HI pins had removed ALU instructions while the shared-load
+//    count stayed fixed. On paper that reversed the trade. It did not help.
+//
+//    The lesson is that SOL pipe utilisation percentages do not predict the value
+//    of moving one instruction between pipes. A 5-point gap between two pipes is
+//    not headroom you can spend: this kernel is issue-limited at 0.84 warps/cycle,
+//    so what matters is the dependency chain feeding the first branch, not which
+//    unit executes each instruction. A 64-bit variable shift also lowers to a
+//    funnel-shift pair on Ada, making the trade nearer -1 LDS / +3 ALU than the
+//    +2 assumed.
+#define DS_BASE2_BITMASK 0
+
+// Bit i set iff i is prime, for i in [0,64). Bases 2..61.
+#if DS_BASE2_BITMASK
+constexpr uint64_t DS_PRIME_MASK64 = 0x28208A20A08A28ACULL;
+#endif
+
+// 8. POPC-FREE BASE 32 AND STAGE REORDER (DS_BASE32_SWAR, DS_BASE32_BEFORE_BASE8,
+//    DS_BASE8_SWAR). Arithmetic verified exhaustively.
+//
+//    MEASURED on the RTX 4070 (sm_89, CUDA 13.4.1), pinned range, same session,
+//    identical candidate counts: 2188.06 -> 2235.09 with DS_BASE32_SWAR and
+//    DS_BASE32_BEFORE_BASE8 both on, +2.15%. The same pair of builds measured
+//    2069.62 -> 2119.47 / 2108.75 with a 3D game sharing the GPU, so the gain
+//    held in a noisy session too. NOT YET MEASURED: the two toggles separately,
+//    DS_BASE8_SWAR, a fresh unroll sweep, and anything on sm_120.
+//
+//    The weighted-popcount base 32 costs 4 LOP3 + 4 POPC + 3 IMAD + adds. POPC
+//    issues at quarter rate on sm_89 (16 results/clk/SM against 64), so that one
+//    line is ~27 ALU issue-equivalents -- the most expensive power-of-two stage
+//    by a factor of two. The replacement sums the 5-bit digits directly:
+//
+//        s    = (lo & 0x01F07C1F) + ((lo >> 5) & 0x01F07C1F) + (lo >> 30);
+//        ds32 = DS32_HI + (((s * 0x00100401) >> 20) & 0xFF);
+//
+//    Digits 0,2,4 and 1,3,5 are added pairwise into three 10-bit slots (each
+//    <= 62); bits 30-31 are the bottom of the digit that straddles the word
+//    boundary and carry weights 1 and 2, so they add straight into slot 0. The
+//    multiply by 1 + 2^10 + 2^20 lands slot0+slot1+slot2 (<= 189) in bits 20-27.
+//    Nine full-rate instructions, no POPC. Checked against the popcount form for
+//    all 2^32 low words: zero mismatches. Same idea as base 16's dp4a fold, which
+//    is the precedent for "the POPC-free form wins".
+//
+//    With base 32 that cheap the stage order changes too. Base 8 before base 32
+//    was right when base 32 cost 27; at ~10 it is the cheaper AND stronger test.
+//    Warp-reach simulated over the pinned benchmark dispatch (1500 warps, 1.5e8
+//    warp-iterations), cost in ALU issue-equivalents per warp-iteration summed
+//    over the three stages after the base 2/4 front:
+//
+//        forms                       order 16,8,32   order 16,32,8
+//        shipped (popcount 8 & 32)       12.12           13.76
+//        base 32 POPC-free                9.98            8.60
+//        base 32 and base 8 POPC-free     9.38            8.41
+//
+//    Moving base 32 up drops base 8's warp-reach from 0.303 to 0.093. NOTE the
+//    table is a cost MODEL, and cost models have a poor record on this kernel;
+//    what it does establish is that the reorder is only worth testing together
+//    with the POPC-free form (it loses, 12.12 -> 13.76, with the popcount form).
+//
+//    DS_BASE8_SWAR is the same treatment for base 8: 11 full-rate instructions
+//    replacing 2 LOP3 + 2 POPC + IMAD + adds. The model gives it almost nothing
+//    (9.98 -> 9.38, or 8.60 -> 8.41 after the reorder), so it is off by default.
+#define DS_BASE32_SWAR 1
+#define DS_BASE32_BEFORE_BASE8 1
+#define DS_BASE8_SWAR 0
+
 // 5. DEAD END -- 32-BIT TRIP COUNT for the inner loop, replacing
 //    `while (candidate < hi_limit)`. Removes ~3 instructions per iteration at the
 //    cost of one divide per outer iteration, amortised 171.8:1. Measured twice:
@@ -538,6 +638,76 @@ std::condition_variable pool_cv;
 
 std::mutex file_mutex; // Protects file I/O
 
+// ---------------------------------------------------------------------------
+// Record provenance.
+//
+// A bare number in ds_records.txt is not a reproducible result. A minimality
+// claim -- "this is the SMALLEST prime with the property" -- is only as good as
+// the range that was actually searched and the build that searched it, and
+// neither is recoverable from the number alone. Anyone checking the work later
+// (including a future you) needs to know what was covered, by what, on what.
+//
+// Populated once in main() before the worker thread starts, then read-only, so
+// no synchronisation is needed beyond the file_mutex that already guards writes.
+// ---------------------------------------------------------------------------
+struct RunProvenance
+{
+	uint64_t start_block = 0;
+	uint64_t end_block = 0;
+	uint64_t subblock_size = 0;
+	uint32_t minbase = 0;
+	uint32_t maxbase = 0;
+	uint64_t verified_from = 0;   // see the note on minimality below
+	char gpu[256] = {0};
+	int sm_major = 0;
+	int sm_minor = 0;
+	int cuda_runtime = 0;
+	int driver = 0;
+	char started[32] = {0};
+	bool header_written = false;
+};
+
+static RunProvenance g_prov;
+
+// ISO-8601-ish local timestamp, e.g. 2026-08-02 14:07:31
+static void timestampNow(char *buf, size_t n)
+{
+	time_t raw;
+	time(&raw);
+	struct tm *ti = localtime(&raw);
+	if (ti == NULL || strftime(buf, n, "%Y-%m-%d %H:%M:%S", ti) == 0)
+		snprintf(buf, n, "unknown-time");
+}
+
+// One header per run, emitted lazily on the first record so that runs which find
+// nothing do not litter the file. Caller must hold file_mutex.
+static void writeProvenanceHeader(FILE *f)
+{
+	if (g_prov.header_written)
+		return;
+	g_prov.header_written = true;
+
+	const uint64_t lo = g_prov.start_block * g_prov.subblock_size;
+	const uint64_t hi = g_prov.end_block * g_prov.subblock_size;
+
+	fprintf(f, "\n# ---------------------------------------------------------------\n");
+	fprintf(f, "# run started : %s\n", g_prov.started);
+	fprintf(f, "# program     : %s\n", global_program_name);
+	fprintf(f, "# build       : %s %s\n", __DATE__, __TIME__);
+	fprintf(f, "# args        : %s %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u\n",
+		  global_program_name, g_prov.start_block, g_prov.end_block,
+		  g_prov.subblock_size, g_prov.minbase, g_prov.maxbase);
+	fprintf(f, "# range       : [%" PRIu64 ", %" PRIu64 ")\n", lo, hi);
+	fprintf(f, "# verified-from: %" PRIu64 "%s\n", g_prov.verified_from,
+		  g_prov.verified_from == 0 ? "   (exhaustive from zero)" : "");
+	fprintf(f, "# bases       : %u to %u\n", g_prov.minbase, g_prov.maxbase);
+	fprintf(f, "# gpu         : %s (compute %d.%d)\n", g_prov.gpu, g_prov.sm_major, g_prov.sm_minor);
+	fprintf(f, "# cuda        : runtime %d.%d, driver %d.%d\n",
+		  g_prov.cuda_runtime / 1000, (g_prov.cuda_runtime % 1000) / 10,
+		  g_prov.driver / 1000, (g_prov.driver % 1000) / 10);
+	fprintf(f, "# ---------------------------------------------------------------\n");
+}
+
 // Log a new record
 void logRecord(uint32_t base, uint64_t candidate)
 {
@@ -550,12 +720,26 @@ void logRecord(uint32_t base, uint64_t candidate)
 	printf(">>> NEW RECORD FOUND: ds(%u) = %s <<<\n", base, formatted_candidate.c_str());
 	fflush(stdout);
 
+	char found[32];
+	timestampNow(found, sizeof(found));
+
 	// Append to file. A failure here is loud: the record only otherwise exists
 	// in the scrollback of whatever terminal is running the campaign.
 	FILE *f = fopen("ds_records.txt", "a");
 	if (f != NULL)
 	{
+		writeProvenanceHeader(f);
+
+		// Human-readable line first, then a machine-parseable one. The tab-separated
+		// form is what a script or an OEIS b-file generator should read: the exact
+		// value with no thousands separators, plus enough context to tell records
+		// from different runs apart if the file is ever concatenated.
 		fprintf(f, ">>> NEW RECORD FOUND: ds(%u) = %s <<<\n", base, formatted_candidate.c_str());
+		fprintf(f, "ds\t%u\t%" PRIu64 "\t%s\tverified-from=%" PRIu64 "\t[%" PRIu64 ",%" PRIu64 ")\t%s\n",
+			  base, candidate, found, g_prov.verified_from,
+			  g_prov.start_block * g_prov.subblock_size,
+			  g_prov.end_block * g_prov.subblock_size,
+			  g_prov.gpu);
 		fclose(f);
 	}
 	else
@@ -568,7 +752,12 @@ void logRecord(uint32_t base, uint64_t candidate)
 }
 
 // Save the progress
-void saveHeartbeatState(uint64_t completed_block, uint64_t end_block, uint64_t subblock_size, uint32_t current_base, uint32_t max_base)
+// The restart line carries verified_from as a 6th argument so the minimality
+// provenance survives an arbitrary chain of restarts. A campaign that began at
+// zero and was interrupted twenty times still records "verified-from 0", because
+// every restart line is generated from the previous run's value rather than from
+// wherever that particular run happened to begin.
+void saveHeartbeatState(uint64_t completed_block, uint64_t end_block, uint64_t subblock_size, uint32_t current_base, uint32_t max_base, uint64_t verified_from)
 {
 	std::lock_guard<std::mutex> lock(file_mutex);
 
@@ -595,8 +784,9 @@ void saveHeartbeatState(uint64_t completed_block, uint64_t end_block, uint64_t s
 	fprintf(f, "--- ENGINE HEARTBEAT ---\n");
 	fprintf(f, "Last Saved: %s\n", buffer);
 	fprintf(f, "Restart Command Args:\n");
-	fprintf(f, "%s %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u\n",
-		  global_program_name, completed_block + 1, end_block, subblock_size, current_base, max_base);
+	fprintf(f, "%s %" PRIu64 " %" PRIu64 " %" PRIu64 " %u %u %" PRIu64 "\n",
+		  global_program_name, completed_block + 1, end_block, subblock_size,
+		  current_base, max_base, verified_from);
 	fflush(f);
 	fclose(f);
 
@@ -667,6 +857,54 @@ __device__ uint32_t d_wheel[WHEEL_COUNT];
 // the pinned expressions are written once instead of once per preprocessor arm
 // (they previously had to be kept in sync by hand), and there is a single place
 // to change if a future toolkit stops needing this.
+// 64-bit and pointer variants, used only on sm_120 -- see DS_PIN_SCALARS_SM120.
+// "l" is the 64-bit register constraint; "r" below is the 32-bit one.
+__device__ __forceinline__ void dsPinRegister64(uint64_t &v)
+{
+#if !defined(__INTELLISENSE__)
+	asm("" : "+l"(v));
+#else
+	(void)v;
+#endif
+}
+
+__device__ __forceinline__ void dsPinPointer(const uint8_t *&p)
+{
+#if !defined(__INTELLISENSE__)
+	asm("" : "+l"(p));
+#else
+	(void)p;
+#endif
+}
+
+// Low-word contributions to the base 32 and base 8 digit sums. The caller adds
+// the hoisted high-word part (DS32_HI / DS8_HI). See note 8 at the top of the file.
+__device__ __forceinline__ uint32_t dsBase32Lo(const uint32_t lo, const uint32_t pc_lo)
+{
+#if DS_BASE32_SWAR
+	(void)pc_lo;
+	const uint32_t s = (lo & 0x01F07C1Fu) + ((lo >> 5) & 0x01F07C1Fu) + (lo >> 30);
+	return ((s * 0x00100401u) >> 20) & 0xFFu;
+#else
+	return pc_lo + __popc(lo & 0x84210842u) + 3u * __popc(lo & 0x08421084u) +
+		 7u * __popc(lo & 0x10842108u) + 15u * __popc(lo & 0x21084210u);
+#endif
+}
+
+__device__ __forceinline__ uint32_t dsBase8Lo(const uint32_t lo, const uint32_t pc_lo)
+{
+#if DS_BASE8_SWAR
+	(void)pc_lo;
+	// Octal digits 0..9 added pairwise into five 6-bit slots (each <= 14). The
+	// multiply sums slots 0-3 into bits 18-23 (<= 56); slot 4 and the two bits
+	// of the straddling digit (weights 1 and 2) are added separately.
+	const uint32_t s = (lo & 0x071C71C7u) + ((lo >> 3) & 0x071C71C7u);
+	return (((s * 0x00041041u) >> 18) & 0x3Fu) + (s >> 24) + (lo >> 30);
+#else
+	return pc_lo + __popc(lo & 0x92492492u) + 3u * __popc(lo & 0x24924924u);
+#endif
+}
+
 __device__ __forceinline__ void dsPinRegister(uint32_t &v)
 {
 	// __INTELLISENSE__ is defined only by the Microsoft IntelliSense engine, never by
@@ -681,6 +919,38 @@ __device__ __forceinline__ void dsPinRegister(uint32_t &v)
 #endif
 }
 
+// Lookup tables, grouped so the kernel takes 6 parameters instead of 18.
+//
+// This is packaging, not optimisation. Kernel parameters live in constant bank 0,
+// and SASS shows Ada folding them straight into instructions as operands --
+// `IMAD.WIDE.U32 R6, R0, R15, c[0x0][0x170]` uses a table base with no register
+// and no load. There were 0 LDC instructions and 353 c[0x0] operand references in
+// the MIN_BASE=32 kernel, so the eleven pointers cost nothing to begin with.
+//
+// Passed BY VALUE rather than by pointer, and deliberately not __constant__:
+// a by-value struct is laid out contiguously in the same parameter space, so the
+// generated code is unchanged. A __constant__ array would instead add a level of
+// indirection (load the pointer, then use it) where the parameter form has none.
+//
+// __restrict__ cannot be attached to struct members, so the kernel re-aliases
+// them to __restrict__ locals on entry; the body below is untouched.
+struct DsTables
+{
+	const uint8_t *sp;
+	const uint8_t *b3;
+	const uint8_t *b5;
+	const uint8_t *b6;
+	const uint8_t *b7;
+	const uint8_t *b9;
+	const uint8_t *b10;
+	const uint8_t *b11;
+	const uint8_t *b12;
+	const uint8_t *b13;
+	const uint8_t *b14;
+	const uint8_t *b15;
+	uint32_t sp_size;
+};
+
 // This is the GPU kernel that filters candidate numbers
 // It's templated on minimum base to remove rendundant base checks at lower bases
 //
@@ -692,16 +962,27 @@ __device__ __forceinline__ void dsPinRegister(uint32_t &v)
 template <uint32_t MIN_BASE>
 __global__ void __launch_bounds__(BLOCK_SIZE, 2) unifiedSearchKernel(
     const uint64_t start_range, const uint64_t end_range,
-    const uint8_t *__restrict__ g_sp, const uint32_t sp_size,
+    const DsTables tab,
     uint64_t *__restrict__ d_results, uint32_t *__restrict__ d_count,
-    const uint8_t *__restrict__ b3, const uint8_t *__restrict__ b5,
-    const uint8_t *__restrict__ b6, const uint8_t *__restrict__ b7,
-    const uint8_t *__restrict__ b9, const uint8_t *__restrict__ b10,
-    const uint8_t *__restrict__ b11, const uint8_t *__restrict__ b12,
-    const uint8_t *__restrict__ b13, const uint8_t *__restrict__ b14,
-    const uint8_t *__restrict__ b15,
     const uint64_t stride)
 {
+	// Unpack to __restrict__ locals so the body is identical to the 18-parameter
+	// form. These are pure aliases -- ptxas folds them back into constant-bank
+	// operands and they cost no registers.
+	const uint32_t sp_size = tab.sp_size;
+	const uint8_t *__restrict__ const g_sp = tab.sp;
+	const uint8_t *__restrict__ const b3 = tab.b3;
+	const uint8_t *__restrict__ const b5 = tab.b5;
+	const uint8_t *__restrict__ const b6 = tab.b6;
+	const uint8_t *__restrict__ const b7 = tab.b7;
+	const uint8_t *__restrict__ const b9 = tab.b9;
+	const uint8_t *__restrict__ const b10 = tab.b10;
+	const uint8_t *__restrict__ const b11 = tab.b11;
+	const uint8_t *__restrict__ const b12 = tab.b12;
+	const uint8_t *__restrict__ const b13 = tab.b13;
+	const uint8_t *__restrict__ const b14 = tab.b14;
+	const uint8_t *__restrict__ const b15 = tab.b15;
+
 	// Shared memory.
 	//
 	// Declared as uint4 rather than uint8_t so the 16-byte alignment comes from
@@ -751,7 +1032,19 @@ __global__ void __launch_bounds__(BLOCK_SIZE, 2) unifiedSearchKernel(
 	}
 
 	// Re-alias to strictly const data pointers for the compute phase
+#if DS_PIN_SCALARS_SM120 && __CUDA_ARCH__ >= 1200
+	// See note 6 at the top of the file. Blackwell holds these in registers rather
+	// than as constant-bank operands, so pin them and stop ptxas shuffling them.
+	uint64_t stride_r = stride;
+	dsPinRegister64(stride_r);
+#define DS_STRIDE stride_r
+	const uint8_t *sp_r = s_sp;
+	dsPinPointer(sp_r);
+	const uint8_t *__restrict__ const local_sp = sp_r;
+#else
+#define DS_STRIDE stride
 	const uint8_t *__restrict__ const local_sp = s_sp;
+#endif
 	const uint8_t *__restrict__ const local_b12 = s_b12;
 	const uint8_t *__restrict__ const local_b6 = s_b6;
 
@@ -879,7 +1172,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE, 2) unifiedSearchKernel(
 			const uint32_t pc_lo = __popc(lo);
 
 			// Check digit sum primality
-			// Base order is optimal for filter strength and check cost
+			// Order is by measured cost against filter strength, not strength alone
 			do
 			{
 				// Power of 2 bases have very low cost
@@ -890,8 +1183,20 @@ __global__ void __launch_bounds__(BLOCK_SIZE, 2) unifiedSearchKernel(
 				const uint32_t ds4 = DS4_HI + pc_lo + __popc(lo & 0xAAAAAAAAu);
 
 				// Check base 2 and base 4 simultaneously (good for ILP)
+#if DS_BASE2_BITMASK
+				// ds2 = popc(candidate) is in [0, 64]. Values 0..63 index the mask
+				// directly. The single out-of-range case, ds2 == 64, is correct
+				// either way ptxas lowers the shift: PTX clamps a 64-bit shift at
+				// the register width and yields 0, while a hardware wrap would give
+				// bit 0, which is also 0 because 0 is not prime. 64 is not prime, so
+				// 0 is the right answer. Still fused with base 4 into one branch.
+				const uint32_t ok2 = (uint32_t)((DS_PRIME_MASK64 >> p) & 1ULL);
+				if (!(ok2 & local_sp[ds4]))
+					break;
+#else
 				if (!(local_sp[p] & local_sp[ds4]))
 					break;
+#endif
 
 				// Base 16 -- nibble fold, then accumulate straight onto the cached
 				// high-word byte sum with a single dp4a. No POPC anywhere in this
@@ -904,23 +1209,49 @@ __global__ void __launch_bounds__(BLOCK_SIZE, 2) unifiedSearchKernel(
 						break;
 				}
 
-				// Base 8 -- two masked popcounts, so 4x the ALU cost of base 16
-				// despite being the stronger filter.
+#if DS_BASE32_BEFORE_BASE8
+				// Base 32 ahead of base 8: with the POPC-free form it is both the
+				// cheaper and the stronger filter. See note 8 at the top of the file.
+				if constexpr (MIN_BASE >= 32)
 				{
-					const uint32_t ds8 = DS8_HI + pc_lo + __popc(lo & 0x92492492u) +
-								 3u * __popc(lo & 0x24924924u);
+					const uint32_t ds32 = DS32_HI + dsBase32Lo(lo, pc_lo);
+					if (!local_sp[ds32])
+						break;
+				}
+#endif
+
+				// Base 8 -- two masked popcounts in the default form, so ~2x the
+				// issue cost of base 16 despite being the stronger filter.
+				{
+					const uint32_t ds8 = DS8_HI + dsBase8Lo(lo, pc_lo);
 					if (!local_sp[ds8])
 						break;
 				}
 
+#if !DS_BASE32_BEFORE_BASE8
 				// Base 32
 				if constexpr (MIN_BASE >= 32)
 				{
-					const uint32_t ds32 = DS32_HI + pc_lo + __popc(lo & 0x84210842u) + 3u * __popc(lo & 0x08421084u) + 7u * __popc(lo & 0x10842108u) + 15u * __popc(lo & 0x21084210u);
-
+					const uint32_t ds32 = DS32_HI + dsBase32Lo(lo, pc_lo);
 					if (!local_sp[ds32])
 						break;
 				}
+#endif
+
+				// DEAD END -- do not re-split. These eleven filters were moved into a
+				// __noinline__ dsDeepTail() to shrink the unrolled body: SASS fell from
+				// 2015 to 919 instructions (the tail is 548, previously inlined 3x; the
+				// hot body is only ~57 per candidate), making unroll 12 cheaper in
+				// footprint than unroll 3 had been. The unroll sweep was then IDENTICAL
+				// in shape -- still peaking at 3 -- and uniformly slower:
+				//   unroll   1     2     3     4     6     8    10
+				//   split  2039  2139  2145  2106  2109  2104  2099
+				//   inline 2043  2147  2180  2148
+				// So static footprint is NOT what limits the unroll factor (registers
+				// and instruction cache were already ruled out). The loss also GREW with
+				// the unroll factor, -0.2% at 1 rising to -2.0% at 4, because the call
+				// site is a scheduling barrier -- it damages exactly the cross-copy
+				// interleaving that unrolling exists to provide.
 
 				// Remaining even bases are stronger filters than odd bases
 				// Each filter from here uses division by constants which are replaced by the compiler
@@ -1302,6 +1633,7 @@ __global__ void __launch_bounds__(BLOCK_SIZE, 2) unifiedSearchKernel(
 						break;
 				}
 
+
 				// Ran the whole gauntlet without breaking.
 				// (no point using __ballot_sync() since chance of multiple threads passing is tiny)
 				// Emitted here rather than via a flag: every break above already
@@ -1324,10 +1656,11 @@ __global__ void __launch_bounds__(BLOCK_SIZE, 2) unifiedSearchKernel(
 			// Safe without a wrap test: the host guarantees
 			// end_range <= UINT64_MAX - stride, so candidate < hi_limit <= end_range
 			// implies candidate + stride cannot overflow.
-			candidate += stride;
+			candidate += DS_STRIDE;
 		}
 	}
 
+#undef DS_STRIDE
 }
 
 // CPU verification worker that checks surviving candidates from the GPU filtering
@@ -1524,7 +1857,7 @@ void verificationWorker(uint64_t end_block, uint64_t subblock_size, uint32_t max
 		auto current_time = std::chrono::steady_clock::now();
 		if (std::chrono::duration_cast<std::chrono::seconds>(current_time - last_heartbeat_time) >= HEARTBEAT_INTERVAL)
 		{
-			saveHeartbeatState(task.subblock_id, end_block, subblock_size, global_minbase.load(), max_target_base);
+			saveHeartbeatState(task.subblock_id, end_block, subblock_size, global_minbase.load(), max_target_base, g_prov.verified_from);
 			last_heartbeat_time = current_time;
 		}
 
@@ -1543,9 +1876,19 @@ void verificationWorker(uint64_t end_block, uint64_t subblock_size, uint32_t max
 // Main entry point
 int main(int argc, char **argv)
 {
-	if (argc != 6)
+	if (argc != 6 && argc != 7)
 	{
-		fprintf(stderr, "Usage: %s start_subblock end_subblock subblock_size minbase maxbase\n",
+		fprintf(stderr,
+			  "Usage: %s start_subblock end_subblock subblock_size minbase maxbase [verified_from]\n"
+			  "\n"
+			  "  verified_from is the absolute number below which the range has ALREADY been\n"
+			  "  exhaustively searched, by this run or by any earlier one. It is what makes a\n"
+			  "  record a minimality claim rather than just a sighting, and it is propagated\n"
+			  "  automatically through the restart line in ds_state.txt -- so a campaign that\n"
+			  "  started at zero keeps 'verified-from 0' across any number of restarts.\n"
+			  "\n"
+			  "  Omit it and it defaults to start_subblock * subblock_size, i.e. the run claims\n"
+			  "  only what it covers itself. That default is always safe and never overstates.\n",
 			  (argc > 0 && argv[0] != NULL) ? argv[0] : "ds");
 		exit(EXIT_FAILURE);
 	}
@@ -1563,6 +1906,24 @@ int main(int argc, char **argv)
 
 	uint64_t minbase_arg = parseU64(argv[4], "minbase");
 	uint64_t maxbase_arg = parseU64(argv[5], "maxbase");
+
+	// Absolute value, not a sub-block index: sub-block indices are meaningless if
+	// subblock_size ever differs between runs, and this value has to stay
+	// comparable across an entire campaign.
+	const uint64_t raw_start = start_block * subblock_size;
+	uint64_t verified_from = (argc == 7) ? parseU64(argv[6], "verified_from") : raw_start;
+
+	// Claiming to have verified above where this run starts would leave a gap that
+	// nothing has ever searched, and every record after it would be a false
+	// minimality claim. Refuse rather than silently record a lie.
+	if (verified_from > raw_start)
+	{
+		fprintf(stderr,
+			  "Error: verified_from (%" PRIu64 ") is above the start of this run (%" PRIu64 ").\n"
+			  "       That would leave [%" PRIu64 ", %" PRIu64 ") unsearched by anything.\n",
+			  verified_from, raw_start, raw_start, verified_from);
+		exit(EXIT_FAILURE);
+	}
 
 	// verificationWorker builds a checklist bases_to_check[MAX_BASE] and fills it
 	// for bases 2..max_fast_check (bounded by max_target_base). Without this guard, a
@@ -1734,6 +2095,24 @@ int main(int argc, char **argv)
 	CUDA_CHECK(cudaMemcpy(d_b14, h_base14, base14Size, cudaMemcpyHostToDevice));
 	CUDA_CHECK(cudaMemcpy(d_b15, h_base15, base15Size, cudaMemcpyHostToDevice));
 
+	// Bundle the table pointers once. Passed by value at every launch, which is
+	// how the kernel gets a 6-parameter signature instead of 18 -- see DsTables.
+	DsTables g_tables;
+	g_tables.sp = d_sp;
+	g_tables.b3 = d_b3;
+	g_tables.b5 = d_b5;
+	g_tables.b6 = d_b6;
+	g_tables.b7 = d_b7;
+	g_tables.b9 = d_b9;
+	g_tables.b10 = d_b10;
+	g_tables.b11 = d_b11;
+	g_tables.b12 = d_b12;
+	g_tables.b13 = d_b13;
+	g_tables.b14 = d_b14;
+	g_tables.b15 = d_b15;
+	g_tables.sp_size = sp_bytes;
+
+
 	// Allocate the results arrays an counts for the double buffered streams (A and B)
 	uint64_t *d_results_A, *d_results_B;
 	uint32_t *d_count_A, *d_count_B;
@@ -1885,8 +2264,36 @@ int main(int argc, char **argv)
 	printf(" Shared Memory: %zu bytes/block (%zu for %d resident)\n",
 		 shared_mem_bytes, shared_mem_bytes * (size_t)blocksPerSM, blocksPerSM);
 	printf(" Inner Loop: base 16 before base 8, base 10 in global, DS*_HI pinned, direct emit\n");
+	printf(" Tuning: base 32 %s, %s base 8; base 8 %s\n",
+		 DS_BASE32_SWAR ? "POPC-free" : "popcount",
+		 DS_BASE32_BEFORE_BASE8 ? "before" : "after",
+		 DS_BASE8_SWAR ? "POPC-free" : "popcount");
 	printf(" Campaign Scope Targets: Bases %u to %u\n", global_minbase.load(), max_target_base);
+	printf(" Verified From: %" PRIu64 "%s\n", verified_from,
+		 verified_from == 0 ? "  (records are exhaustive minimality claims)"
+					  : "  (records are minimal only above this point)");
 	printf("====================================================\n");
+
+	// Capture provenance BEFORE the first logRecord call. The trivial ds(1)..ds(7)
+	// seeding below writes records, so this has to be populated first or those
+	// lines would carry an empty header. Written once here, read-only thereafter,
+	// so the worker thread needs no extra synchronisation to read it.
+	{
+		g_prov.start_block = start_block;
+		g_prov.end_block = end_block;
+		g_prov.subblock_size = subblock_size;
+		g_prov.minbase = (uint32_t)minbase_arg;
+		g_prov.maxbase = max_target_base;
+		g_prov.verified_from = verified_from;
+		snprintf(g_prov.gpu, sizeof(g_prov.gpu), "%s", prop.name);
+		g_prov.sm_major = prop.major;
+		g_prov.sm_minor = prop.minor;
+		if (cudaRuntimeGetVersion(&g_prov.cuda_runtime) != cudaSuccess)
+			g_prov.cuda_runtime = 0;
+		if (cudaDriverGetVersion(&g_prov.driver) != cudaSuccess)
+			g_prov.driver = 0;
+		timestampNow(g_prov.started, sizeof(g_prov.started));
+	}
 
 	// Output the trivial entries which are ds(1) through ds(7).
 	// This also guarantees that minbase is at least 9 by the time the dispatch
@@ -1993,31 +2400,31 @@ int main(int argc, char **argv)
 			switch (instantiatedMinBase(mb))
 			{
 			case 32:
-				unifiedSearchKernel<32><<<gridSize, blockSize, shared_mem_bytes, stream>>>(start, start + total, d_sp, sp_bytes, results, count, d_b3, d_b5, d_b6, d_b7, d_b9, d_b10, d_b11, d_b12, d_b13, d_b14, d_b15, stride);
+				unifiedSearchKernel<32><<<gridSize, blockSize, shared_mem_bytes, stream>>>(start, start + total, g_tables, results, count, stride);
 				break;
 			case 16:
-				unifiedSearchKernel<16><<<gridSize, blockSize, shared_mem_bytes, stream>>>(start, start + total, d_sp, sp_bytes, results, count, d_b3, d_b5, d_b6, d_b7, d_b9, d_b10, d_b11, d_b12, d_b13, d_b14, d_b15, stride);
+				unifiedSearchKernel<16><<<gridSize, blockSize, shared_mem_bytes, stream>>>(start, start + total, g_tables, results, count, stride);
 				break;
 			case 15:
-				unifiedSearchKernel<15><<<gridSize, blockSize, shared_mem_bytes, stream>>>(start, start + total, d_sp, sp_bytes, results, count, d_b3, d_b5, d_b6, d_b7, d_b9, d_b10, d_b11, d_b12, d_b13, d_b14, d_b15, stride);
+				unifiedSearchKernel<15><<<gridSize, blockSize, shared_mem_bytes, stream>>>(start, start + total, g_tables, results, count, stride);
 				break;
 			case 14:
-				unifiedSearchKernel<14><<<gridSize, blockSize, shared_mem_bytes, stream>>>(start, start + total, d_sp, sp_bytes, results, count, d_b3, d_b5, d_b6, d_b7, d_b9, d_b10, d_b11, d_b12, d_b13, d_b14, d_b15, stride);
+				unifiedSearchKernel<14><<<gridSize, blockSize, shared_mem_bytes, stream>>>(start, start + total, g_tables, results, count, stride);
 				break;
 			case 13:
-				unifiedSearchKernel<13><<<gridSize, blockSize, shared_mem_bytes, stream>>>(start, start + total, d_sp, sp_bytes, results, count, d_b3, d_b5, d_b6, d_b7, d_b9, d_b10, d_b11, d_b12, d_b13, d_b14, d_b15, stride);
+				unifiedSearchKernel<13><<<gridSize, blockSize, shared_mem_bytes, stream>>>(start, start + total, g_tables, results, count, stride);
 				break;
 			case 12:
-				unifiedSearchKernel<12><<<gridSize, blockSize, shared_mem_bytes, stream>>>(start, start + total, d_sp, sp_bytes, results, count, d_b3, d_b5, d_b6, d_b7, d_b9, d_b10, d_b11, d_b12, d_b13, d_b14, d_b15, stride);
+				unifiedSearchKernel<12><<<gridSize, blockSize, shared_mem_bytes, stream>>>(start, start + total, g_tables, results, count, stride);
 				break;
 			case 11:
-				unifiedSearchKernel<11><<<gridSize, blockSize, shared_mem_bytes, stream>>>(start, start + total, d_sp, sp_bytes, results, count, d_b3, d_b5, d_b6, d_b7, d_b9, d_b10, d_b11, d_b12, d_b13, d_b14, d_b15, stride);
+				unifiedSearchKernel<11><<<gridSize, blockSize, shared_mem_bytes, stream>>>(start, start + total, g_tables, results, count, stride);
 				break;
 			case 10:
-				unifiedSearchKernel<10><<<gridSize, blockSize, shared_mem_bytes, stream>>>(start, start + total, d_sp, sp_bytes, results, count, d_b3, d_b5, d_b6, d_b7, d_b9, d_b10, d_b11, d_b12, d_b13, d_b14, d_b15, stride);
+				unifiedSearchKernel<10><<<gridSize, blockSize, shared_mem_bytes, stream>>>(start, start + total, g_tables, results, count, stride);
 				break;
 			case 9:
-				unifiedSearchKernel<9><<<gridSize, blockSize, shared_mem_bytes, stream>>>(start, start + total, d_sp, sp_bytes, results, count, d_b3, d_b5, d_b6, d_b7, d_b9, d_b10, d_b11, d_b12, d_b13, d_b14, d_b15, stride);
+				unifiedSearchKernel<9><<<gridSize, blockSize, shared_mem_bytes, stream>>>(start, start + total, g_tables, results, count, stride);
 				break;
 			default:
 				// Unreachable: the trivial ds(1)..ds(7) seeding above lifts
